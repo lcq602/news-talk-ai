@@ -51,7 +51,7 @@ def test_feedback_contract_and_cleanup():
 
 
 def test_full_session_flow(monkeypatch):
-    async def fake_model(messages):
+    async def fake_model(messages, *, article_text=None):
         return sample_feedback()
 
     monkeypatch.setattr(main, "ask_model", fake_model)

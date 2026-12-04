@@ -5,7 +5,7 @@ from app import main
 def test_comprehension_discussion_and_recurring_error(monkeypatch):
     calls = []
 
-    async def fake(messages):
+    async def fake(messages, *, article_text=None):
         calls.append(messages)
         return main.TutorResponse(
             reply_en="I see your point.", polished_version="AI can help shops.",
@@ -41,7 +41,7 @@ def test_upstream_failure_does_not_advance_state(monkeypatch):
     from fastapi import HTTPException
     state = {"fail": False}
 
-    async def fake(messages):
+    async def fake(messages, *, article_text=None):
         if state["fail"]:
             raise HTTPException(status_code=502, detail="provider failed")
         return main.TutorResponse(

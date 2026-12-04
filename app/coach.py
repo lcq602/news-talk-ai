@@ -20,7 +20,7 @@ CORRECTION_TYPES = (
 class PracticeState:
     completed_answers: int = 0
     error_counts: Counter[str] = field(default_factory=Counter)
-    review_issued_for: set[str] = field(default_factory=set
+    review_issued_for: set[str] = field(default_factory=set)
 
     @property
     def stage(self) -> str:
