@@ -54,6 +54,10 @@
     .review-turn { border-top: 1px solid #e7e9ee; padding: 8px 0; }
     .review-turn p { margin: 4px 0; }
     .review-turn ul { margin: 5px 0; padding-left: 22px; }
+    .save-card { margin-left: 6px; padding: 2px 7px; font-size: 12px; }
+    .notebook-card { border-top: 1px solid #e7e9ee; padding: 12px 0; }
+    .notebook-card p { margin: 6px 0; white-space: pre-wrap; }
+    #notebook-count { margin: 0 0 8px; }
     @media(max-width: 850px) { main { grid-template-columns: 1fr; } .chat { height: 640px; } }
   </style>
 </head>
@@ -85,6 +89,7 @@
       <div class="chat-head">
         <h2>AI English Tutor</h2>
         <div class="chat-actions">
+          <button class="secondary" id="notebook" type="button">错句本</button>
           <button class="secondary" id="review" type="button" disabled>复盘</button>
           <button class="secondary" id="restart" type="button">新对话</button>
         </div>
@@ -124,6 +129,13 @@
       <form method="dialog"><button class="secondary">关闭</button></form>
     </div>
   </dialog>
+  <dialog class="review-dialog" id="notebook-dialog" aria-labelledby="notebook-title">
+    <h2 id="notebook-title">我的错句本</h2>
+    <p class="note">只保存你主动收藏的错句，保留在当前浏览器。先自己改，再展开看参考答案。</p>
+    <p class="note" id="notebook-count" role="status"></p>
+    <div class="review-content" id="notebook-content"></div>
+    <form method="dialog"><button class="secondary">关闭</button></form>
+  </dialog>
 <script>
 (() => {
   const el = id => document.getElementById(id);
@@ -135,6 +147,78 @@
   let pending = null;
   const storageKey = 'newstalk.progress.v1';
   const remember = el('remember-progress');
+  const notebookKey = 'newstalk.notebook.v1';
+  const validCard = card => card && ['original','suggested','explanation_zh','type'].every(key => typeof card[key] === 'string');
+  let cards = loadCards();
+
+  function loadCards() {
+    try {
+      const value = JSON.parse(localStorage.getItem(notebookKey));
+      return Array.isArray(value) ? value.filter(validCard).slice(0, 300) : [];
+    } catch { return []; }
+  }
+  function cardKey(card) {
+    return JSON.stringify([card.original, card.suggested]);
+  }
+  function updateCards(next) {
+    try { localStorage.setItem(notebookKey, JSON.stringify(next)); }
+    catch { return false; }
+    cards = next;
+    return true;
+  }
+  function addCardButton(parent, card) {
+    if (!validCard(card) || card.type === 'factual' || card.type === 'naturalness') return;
+    const button = text('button', '', parent, 'secondary save-card');
+    button.type = 'button';
+    button.dataset.cardKey = cardKey(card);
+    updateCardButtons();
+    button.addEventListener('click', () => {
+      if (cards.some(item => cardKey(item) === cardKey(card))) return;
+      if (cards.length >= 300) return showError('错句本已满（300 条），移除不需要的错句后再试。');
+      if (!updateCards([card, ...cards])) return showError('浏览器未能保存错句，请检查本地存储设置。');
+      updateCardButtons();
+    });
+  }
+  function updateCardButtons() {
+    const keys = new Set(cards.map(cardKey));
+    for (const button of document.querySelectorAll('[data-card-key]')) {
+      button.disabled = keys.has(button.dataset.cardKey);
+      button.textContent = button.disabled ? '已收藏' : '收藏';
+    }
+  }
+  function renderNotebook() {
+    const target = el('notebook-content');
+    target.replaceChildren();
+    el('notebook-count').textContent = '共 ' + cards.length + ' 条';
+    if (!cards.length) return text('p', '还没有错句。练习中点「收藏」，这里就会出现第一张卡片。', target);
+    for (const card of cards) {
+      const box = text('div', '', target, 'notebook-card');
+      text('p', card.original, box);
+      const details = text('details', '', box);
+      text('summary', '查看参考写法', details);
+      text('p', card.suggested, details);
+      text('p', card.explanation_zh, details, 'note');
+      const remove = text('button', '移除这条', box, 'secondary save-card');
+      remove.type = 'button';
+      remove.addEventListener('click', () => {
+        if (!updateCards(cards.filter(item => cardKey(item) !== cardKey(card)))) {
+          el('notebook-count').textContent = '浏览器未能保存删除操作。';
+          return;
+        }
+        updateCardButtons();
+        renderNotebook();
+        const nextButton = target.querySelector('button') || el('notebook-dialog').querySelector('form button');
+        nextButton?.focus();
+      });
+    }
+  }
+  el('notebook').addEventListener('click', () => {
+    // Other tabs may have changed the collection while this tab stayed open.
+    cards = loadCards();
+    updateCardButtons();
+    renderNotebook();
+    el('notebook-dialog').showModal();
+  });
 
   function saveProgress() {
     try {
@@ -225,7 +309,8 @@
       if (f.corrections.length) {
         const list = text('ul', '', feedback);
         for (const c of f.corrections) {
-          text('li', '[' + c.type + '] ' + c.original + ' → ' + c.suggested + ' — ' + c.explanation_zh, list);
+          const entry = text('li', '[' + c.type + '] ' + c.original + ' → ' + c.suggested + ' — ' + c.explanation_zh, list);
+          addCardButton(entry, c);
         }
       }
       if (f.useful_phrases.length) {
@@ -307,6 +392,13 @@
     } finally { setBusy(false); }
     if (sessionId) input.focus();
   }
+  window.addEventListener('storage', event => {
+    if (event.key === notebookKey || event.key === null) {
+      cards = loadCards();
+      updateCardButtons();
+      if (el('notebook-dialog').open) renderNotebook();
+    }
+  });
   remember.addEventListener('change', saveProgress);
   articleText.addEventListener('input', saveProgress);
   input.addEventListener('input', saveProgress);
