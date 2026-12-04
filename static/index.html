@@ -145,6 +145,11 @@
   let sessionId = null, busy = false, phase = 'comprehension';
   let reviewTurns = [], opening = null;
   let pending = null;
+  let turnLimit = 30;
+  function requestId() {
+    if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
+    return null; // Plain HTTP on a non-loopback host may not expose randomUUID.
+  }
   const storageKey = 'newstalk.progress.v1';
   const remember = el('remember-progress');
   const notebookKey = 'newstalk.notebook.v1';
@@ -274,16 +279,24 @@
     return node;
   }
   function setBusy(v, label) {
-    busy = v; send.disabled = v; el('restart').disabled = v; input.disabled = v || !sessionId;
+    busy = v;
+    const reachedLimit = Boolean(sessionId && reviewTurns.length >= turnLimit);
+    send.disabled = v || reachedLimit;
+    el('restart').disabled = v;
+    input.disabled = v || !sessionId || reachedLimit;
     el('review').disabled = !reviewTurns.length;
     syncArticle();
     if (label || !status.classList.contains('error')) {
-      status.textContent = label || (sessionId ? (phase === 'discussion' ? '自由讨论' : '阅读理解') : '未开始');
+      const stage = phase === 'discussion' ? '自由讨论' : '阅读理解';
+      status.textContent = label || (reachedLimit ? '本篇练习已完成，可复盘或开启新对话。'
+        : sessionId ? stage + ' · ' + reviewTurns.length + '/' + turnLimit + ' 轮' : '未开始');
     }
     if (v) status.classList.remove('error');
   }
   async function api(url, options) {
-    const response = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...options });
+    let response;
+    try { response = await fetch(url, { headers: { 'Content-Type': 'application/json' }, cache: 'no-store', ...options }); }
+    catch { throw new Error('暂时连不上服务。内容已保留，恢复后可重试。'); }
     let body;
     try { body = await response.json(); } catch { throw new Error('服务返回无效 JSON'); }
     if (!response.ok) {
@@ -336,6 +349,34 @@
     }
   }
 
+  function expireSession() {
+    sessionId = null;
+    opening = null;
+    pending = null;
+    send.textContent = '重新开始';
+    saveProgress();
+  }
+
+  async function syncRestoredSession() {
+    setBusy(true, '正在确认练习进度…');
+    try {
+      const server = await api('/api/session/' + encodeURIComponent(sessionId));
+      opening = server.opening;
+      reviewTurns = server.turns;
+      turnLimit = server.turn_limit;
+      phase = reviewTurns.at(-1)?.feedback.phase || opening.phase;
+      if (pending?.id && reviewTurns.some(turn => turn.request_id === pending.id)) {
+        if (input.value.trim() === pending.answer) input.value = '';
+        pending = null;
+      }
+      renderConversation();
+      saveProgress();
+    } catch (error) {
+      if (error.status === 404) expireSession();
+      showError(error.message);
+    } finally { setBusy(false); }
+  }
+
   async function start() {
     const paste = source.value === 'paste';
     const passage = paste ? articleText.value.trim() : null;
@@ -370,25 +411,22 @@
     if (busy) return;
     if (!sessionId) return start();
     const content = input.value.trim();
-    if (!content) return;
-    setBusy(true, 'AI is reviewing your English...');
+    if (!content || reviewTurns.length >= turnLimit) return;
+    if (pending?.answer !== content) pending = { id: requestId(), answer: content };
+    saveProgress();
+    setBusy(true, 'AI 正在检查你的英文…');
     try {
-      const data = await api('/api/chat', { method: 'POST', body: JSON.stringify({ session_id: sessionId, message: content }) });
+      const data = await api('/api/chat', { method: 'POST', body: JSON.stringify({ session_id: sessionId, message: content, request_id: pending.id }) });
       renderAnswer(content);
       input.value = '';
       phase = data.phase;
-      reviewTurns.push({ answer: content, feedback: data });
+      reviewTurns.push({ answer: content, feedback: data, request_id: pending.id });
+      pending = null;
       renderFeedback(data);
       saveProgress();
     } catch (error) {
       showError(error.message);
-      if (error.status === 404) {
-        sessionId = null;
-        opening = null;
-        pending = null;
-        send.textContent = '重新开始';
-        saveProgress();
-      }
+      if (error.status === 404) expireSession();
     } finally { setBusy(false); }
     if (sessionId) input.focus();
   }
@@ -444,7 +482,8 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
   restoreProgress();
-  setBusy(false, sessionId ? '已恢复练习' : undefined);
+  if (sessionId) syncRestoredSession();
+  else setBusy(false);
   api('/api/status').then(data => { el('setup-hint').hidden = data.model_configured || Boolean(sessionId); }).catch(() => {});
   send.addEventListener('click', submit);
   input.addEventListener('keydown', event => {

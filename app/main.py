@@ -8,12 +8,13 @@ import re
 import secrets
 from pathlib import Path
 from threading import Lock
+from uuid import UUID
 from typing import Literal
 
 import httpx
 from dotenv import load_dotenv
 from app.coach import PracticeState, instruction_message
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
@@ -30,6 +31,8 @@ SESSIONS: dict[str, list[dict[str, str]]] = {}
 SESSION_ARTICLES: dict[str, str] = {}
 PRACTICE: dict[str, PracticeState] = {}
 SESSION_BUSY: set[str] = set()
+# Completed requests are indexed only for the lifetime of their session.
+SESSION_REQUESTS: dict[str, dict[UUID, int]] = {}
 MAX_TURNS = 30
 MAX_SESSIONS = 100
 MAX_MESSAGE_CHARS = 2000
@@ -64,6 +67,18 @@ class StartResult(BaseModel):
     feedback: TutorResponse
 
 
+class PracticeTurn(BaseModel):
+    answer: str
+    feedback: TutorResponse
+    request_id: UUID | None = None
+
+
+class SessionSnapshot(BaseModel):
+    opening: TutorResponse
+    turns: list[PracticeTurn]
+    turn_limit: int
+
+
 class StartRequest(BaseModel):
     article_text: str | None = Field(default=None, max_length=MAX_ARTICLE_CHARS)
 
@@ -81,6 +96,7 @@ class StartRequest(BaseModel):
 class ChatRequest(BaseModel):
     session_id: str
     message: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
+    request_id: UUID | None = None
 
 
 def provider_settings() -> tuple[str, str, str]:
@@ -205,11 +221,32 @@ async def start_session(req: StartRequest | None = None) -> StartResult:
         if article_text is not None:
             SESSION_ARTICLES[session_id] = article_text
         PRACTICE[session_id] = PracticeState()
+        SESSION_REQUESTS[session_id] = {}
         SESSIONS[session_id] = [
             {"role": "user", "content": "OPENING TURN: greet me briefly and ask one question about the article. Do not provide corrections."},
             {"role": "assistant", "content": opening.model_dump_json()},
         ]
     return StartResult(session_id=session_id, feedback=opening)
+
+
+@app.get("/api/session/{session_id}", response_model=SessionSnapshot)
+def get_session(session_id: str, response: Response) -> SessionSnapshot:
+    response.headers["Cache-Control"] = "no-store"
+    with SESSION_LOCK:
+        history = SESSIONS.get(session_id)
+        if history is None:
+            raise HTTPException(404, detail="会话已结束或服务已重启。旧复盘仍可以下载。")
+        turn_ids = {index: request_id for request_id, index in SESSION_REQUESTS[session_id].items()}
+        return SessionSnapshot(
+            opening=TutorResponse.model_validate_json(history[1]["content"]),
+            turns=[
+                PracticeTurn(answer=history[i]["content"],
+                             feedback=TutorResponse.model_validate_json(history[i + 1]["content"]),
+                             request_id=turn_ids.get(i))
+                for i in range(2, len(history), 2)
+            ],
+            turn_limit=MAX_TURNS,
+        )
 
 
 @app.post("/api/chat", response_model=TutorResponse)
@@ -218,11 +255,17 @@ async def chat(req: ChatRequest) -> TutorResponse:
     if not user_text:
         raise HTTPException(status_code=422, detail="请输入英文内容。")
     with SESSION_LOCK:
-        if req.session_id in SESSION_BUSY:
-            raise HTTPException(status_code=409, detail="上一条消息正在处理中，请勿重复发送。")
         history = SESSIONS.get(req.session_id)
         if history is None:
             raise HTTPException(status_code=404, detail="会话不存在或服务已重启，请重新开始。")
+        if req.request_id is not None:
+            index = SESSION_REQUESTS[req.session_id].get(req.request_id)
+            if index is not None:
+                if history[index]["content"] != user_text:
+                    raise HTTPException(409, detail="这条请求编号已用于另一条消息，请重新发送。")
+                return TutorResponse.model_validate_json(history[index + 1]["content"])
+        if req.session_id in SESSION_BUSY:
+            raise HTTPException(status_code=409, detail="上一条消息还在处理中，稍等一下再重试。")
         if (len(history) - 2) // 2 >= MAX_TURNS:
             raise HTTPException(status_code=429, detail="本次练习达到 30 轮限制，请重新开始。")
         snapshot = list(history)
@@ -242,6 +285,8 @@ async def chat(req: ChatRequest) -> TutorResponse:
                 raise HTTPException(status_code=409, detail="会话历史已变化，请重试。")
             feedback.focus_tip = practice.record(feedback.corrections)
             feedback.phase = practice.stage
+            if req.request_id is not None:
+                SESSION_REQUESTS[req.session_id][req.request_id] = len(current)
             current.extend([
                 {"role": "user", "content": user_text},
                 {"role": "assistant", "content": feedback.model_dump_json()},
@@ -259,5 +304,6 @@ def delete_session(session_id: str) -> dict[str, bool]:
             raise HTTPException(status_code=404, detail="会话不存在。")
         PRACTICE.pop(session_id, None)
         SESSION_ARTICLES.pop(session_id, None)
+        SESSION_REQUESTS.pop(session_id, None)
         SESSION_BUSY.discard(session_id)
     return {"deleted": True}
