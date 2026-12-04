@@ -110,13 +110,14 @@
           <span id="status" role="status">未开始</span>
           <button id="send" type="button">开始对话</button>
         </div>
-        <div class="note">Enter 发送，Shift + Enter 换行。AI 会指出拼写、语法、用词和自然度问题。</div>
+        <div class="note">Enter 发送，Shift + Enter 换行。</div>
+        <label class="note"><input type="checkbox" id="remember-progress" checked> 在此标签页保留练习，刷新后可继续</label>
       </div>
     </section>
   </main>
   <dialog class="review-dialog" id="review-dialog" aria-labelledby="review-title">
     <h2 id="review-title">本次练习复盘</h2>
-    <p class="note">以下是模型给出的建议。复盘只保留在当前页面，下载后可以离线复习。</p>
+    <p class="note">以下是模型给出的建议。开始下一篇前可以下载，方便离线复习。</p>
     <div class="review-content" id="review-content"></div>
     <div class="actions">
       <button id="download-review" type="button">下载纯文本</button>
@@ -130,7 +131,44 @@
   const source = el('article-source'), articleText = el('article-text');
   const maxArticleChars = 12000;
   let sessionId = null, busy = false, phase = 'comprehension';
-  let reviewTurns = [];
+  let reviewTurns = [], opening = null;
+  let pending = null;
+  const storageKey = 'newstalk.progress.v1';
+  const remember = el('remember-progress');
+
+  function saveProgress() {
+    try {
+      if (!remember.checked) {
+        sessionStorage.setItem(storageKey, '{"disabled":true}');
+        return;
+      }
+      sessionStorage.setItem(storageKey, JSON.stringify({
+        sessionId, opening, phase, reviewTurns, pending,
+        source: source.value, article: articleText.value.slice(0, maxArticleChars * 2), draft: input.value,
+      }));
+    } catch { /* storage may be unavailable; the current practice can continue */ }
+  }
+
+  function restoreProgress() {
+    let saved;
+    try { saved = JSON.parse(sessionStorage.getItem(storageKey)); } catch { return; }
+    if (!saved) return;
+    if (saved.disabled) { remember.checked = false; return; }
+    if (!Array.isArray(saved.reviewTurns)) return;
+    source.value = saved.source === 'paste' ? 'paste' : 'sample';
+    articleText.value = saved.article || '';
+    input.value = saved.draft || '';
+    reviewTurns = saved.reviewTurns;
+    phase = saved.phase;
+    pending = saved.pending || null;
+    if (!saved.sessionId || !saved.opening) return;
+    sessionId = saved.sessionId;
+    opening = saved.opening;
+    el('paste-preview').textContent = articleText.value.trim();
+    renderConversation();
+    send.textContent = '发送';
+    status.textContent = '已恢复练习';
+  }
   function syncArticle() {
     const paste = source.value === 'paste';
     source.disabled = busy || Boolean(sessionId);
@@ -198,6 +236,21 @@
     }
     scrollArea.scrollTop = scrollArea.scrollHeight;
   }
+  function renderAnswer(answer) {
+    const bubble = text('div', '', messages, 'bubble mine');
+    text('div', 'You', bubble, 'who');
+    text('div', answer, bubble, 'text');
+  }
+
+  function renderConversation() {
+    messages.replaceChildren();
+    if (opening) renderFeedback(opening);
+    for (const turn of reviewTurns) {
+      renderAnswer(turn.answer);
+      renderFeedback(turn.feedback);
+    }
+  }
+
   async function start() {
     const paste = source.value === 'paste';
     const passage = paste ? articleText.value.trim() : null;
@@ -215,11 +268,13 @@
       });
       sessionId = data.session_id;
       phase = data.feedback.phase;
+      opening = data.feedback;
+      pending = null;
       reviewTurns = [];
       el('setup-hint').hidden = true;
       el('paste-preview').textContent = passage || '';
-      messages.replaceChildren();
-      renderFeedback(data.feedback);
+      renderConversation();
+      saveProgress();
       send.textContent = '发送';
       started = true;
     } catch (error) { showError(error.message); }
@@ -234,23 +289,29 @@
     setBusy(true, 'AI is reviewing your English...');
     try {
       const data = await api('/api/chat', { method: 'POST', body: JSON.stringify({ session_id: sessionId, message: content }) });
-      const bubble = text('div', '', messages, 'bubble mine');
-      text('div', 'You', bubble, 'who');
-      text('div', content, bubble, 'text');
+      renderAnswer(content);
       input.value = '';
       phase = data.phase;
       reviewTurns.push({ answer: content, feedback: data });
       renderFeedback(data);
+      saveProgress();
     } catch (error) {
       showError(error.message);
       if (error.status === 404) {
         sessionId = null;
+        opening = null;
+        pending = null;
         send.textContent = '重新开始';
+        saveProgress();
       }
     } finally { setBusy(false); }
     if (sessionId) input.focus();
   }
+  remember.addEventListener('change', saveProgress);
+  articleText.addEventListener('input', saveProgress);
+  input.addEventListener('input', saveProgress);
   source.addEventListener('change', () => {
+    saveProgress();
     status.classList.remove('error');
     setBusy(false);
   });
@@ -290,7 +351,8 @@
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
-  setBusy(false);
+  restoreProgress();
+  setBusy(false, sessionId ? '已恢复练习' : undefined);
   api('/api/status').then(data => { el('setup-hint').hidden = data.model_configured || Boolean(sessionId); }).catch(() => {});
   send.addEventListener('click', submit);
   input.addEventListener('keydown', event => {
@@ -303,11 +365,12 @@
       try { await api('/api/session/' + encodeURIComponent(sessionId), { method: 'DELETE' }); }
       catch { /* restart locally even if the remote session expired */ }
     }
-    sessionId = null; input.value = '';
+    sessionId = null; opening = null; pending = null; input.value = '';
     messages.replaceChildren();
     text('p', reviewTurns.length ? '新会话未开始。上次复盘保留到下一次练习开始前，可先下载。' : '新会话未开始。', messages, 'note');
     send.textContent = '开始对话';
     el('paste-preview').textContent = '';
+    saveProgress();
     setBusy(false);
   });
   fetch('/api/article').then(r => { if (!r.ok) throw new Error('文章加载失败'); return r.json(); }).then(data => {
