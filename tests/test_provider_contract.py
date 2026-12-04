@@ -29,3 +29,20 @@ def test_openai_compatible_http_contract(monkeypatch):
     assert payload["model"] == "demo-model"
     assert payload["messages"][0]["role"] == "system"
     assert payload["messages"][-1]["content"] == "AI can helps."
+
+
+def test_provider_error_guides_user_without_leaking_response(monkeypatch):
+    import pytest
+
+    def handle(request):
+        return httpx.Response(401, text="sensitive provider response")
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(main.httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_MODEL", "test-model")
+    with pytest.raises(main.HTTPException) as exc:
+        asyncio.run(main.ask_model([{"role": "user", "content": "Hello."}]))
+    assert exc.value.status_code == 502
+    assert "OPENAI_API_KEY" in exc.value.detail
+    assert "sensitive provider response" not in exc.value.detail

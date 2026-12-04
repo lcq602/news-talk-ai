@@ -74,3 +74,12 @@ def test_empty_message_rejected():
 def test_message_limit():
     result = client.post("/api/chat", json={"session_id": "missing", "message": "x" * 2001})
     assert result.status_code == 422
+
+
+def test_status_reports_configuration_without_leaking_settings(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    assert client.get("/api/status").json() == {"model_configured": False}
+    monkeypatch.setenv("OPENAI_API_KEY", "a-private-key")
+    monkeypatch.setenv("OPENAI_MODEL", "a-model")
+    assert client.get("/api/status").json() == {"model_configured": True}

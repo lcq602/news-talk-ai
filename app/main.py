@@ -152,15 +152,37 @@ async def ask_model(messages: list[dict[str, str]], *, article_text: str | None 
             raw = data["choices"][0]["message"]["content"]
             if not isinstance(raw, str) or not raw.strip():
                 raise ValueError("Empty model content")
+        except httpx.TimeoutException as exc:
+            raise HTTPException(status_code=504, detail="模型等待超时。可以重试，或在 .env 调高 AI_TIMEOUT_SECONDS 后重启服务。") from exc
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code
+            logger.warning("Upstream model returned HTTP %s", code)
+            detail = {
+                401: "模型服务拒绝了认证。请检查 .env 中的 OPENAI_API_KEY。",
+                403: "模型服务拒绝了请求。请检查 API 密钥和模型权限。",
+                404: "模型或接口地址不存在。请检查 OPENAI_MODEL 和 OPENAI_BASE_URL。",
+                429: "模型服务限制了调用。请稍后重试，或检查服务额度。",
+            }.get(code, "模型服务暂时无法处理请求，请稍后重试。")
+            raise HTTPException(status_code=502, detail=detail) from exc
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
             logger.warning("Upstream model request failed: %s", type(exc).__name__)
-            raise HTTPException(status_code=502, detail="AI 接口请求失败。请检查模型名称、接口兼容性或网络连接。") from exc
+            raise HTTPException(status_code=502, detail="无法连接模型或读取回复。请检查网络和接口兼容性。") from exc
     return decode_feedback(raw)
 
 
 @app.get("/")
 def home() -> FileResponse:
     return FileResponse(ROOT / "static/index.html")
+
+
+@app.get("/api/status")
+def status() -> dict[str, bool]:
+    """Report configuration presence, not network connectivity or credentials."""
+    try:
+        provider_settings()
+    except HTTPException:
+        return {"model_configured": False}
+    return {"model_configured": True}
 
 
 @app.get("/api/article")

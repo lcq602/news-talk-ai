@@ -42,6 +42,18 @@
     .actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
     #status { color: #58677a; font-size: 12px; flex: 1; }
     .error { color: #b91c1c !important; }
+    :focus-visible { outline: 2px solid #245db6; outline-offset: 3px; }
+    .setup-hint { padding: 12px; margin-bottom: 12px; background: #fff7e5; border-radius: 8px; }
+    .setup-hint code { overflow-wrap: anywhere; }
+    .chat-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+    .chat-actions button { padding: 6px 10px; }
+    .review-dialog { width: min(640px, calc(100% - 24px)); max-height: 85vh; border: 1px solid #e7e9ee; border-radius: 14px; padding: 20px; color: inherit; }
+    .review-dialog::backdrop { background: #17213275; }
+    .review-dialog h2 { margin: 0 0 10px; }
+    .review-content { overflow-wrap: anywhere; }
+    .review-turn { border-top: 1px solid #e7e9ee; padding: 8px 0; }
+    .review-turn p { margin: 4px 0; }
+    .review-turn ul { margin: 5px 0; padding-left: 22px; }
     @media(max-width: 850px) { main { grid-template-columns: 1fr; } .chat { height: 640px; } }
   </style>
 </head>
@@ -72,28 +84,53 @@
     <section class="chat">
       <div class="chat-head">
         <h2>AI English Tutor</h2>
-        <button class="secondary" id="restart" type="button">新对话</button>
+        <div class="chat-actions">
+          <button class="secondary" id="review" type="button" disabled>复盘</button>
+          <button class="secondary" id="restart" type="button">新对话</button>
+        </div>
       </div>
       <div class="messages" id="messages" role="log" aria-live="polite" aria-label="Chat messages">
-        <p class="note">点击“开始对话”，AI 会围绕左侧文章提问。</p>
+        <div class="setup-hint" id="setup-hint" hidden>
+          <strong>还没有配置模型</strong>
+          <div>在项目目录将 <code>.env.example</code> 复制为 <code>.env</code>，填写 <code>OPENAI_API_KEY</code> 和 <code>OPENAI_MODEL</code>。第三方服务还需填写 <code>OPENAI_BASE_URL</code>。保存后重启服务并刷新此页。</div>
+        </div>
+        <div id="conversation">
+          <p class="note">选一篇文章，再点「开始对话」。先回答两道阅读理解问题，然后再聊你的看法。</p>
+          <details id="example">
+            <summary>不调用模型，看看纠错示例</summary>
+            <p><strong>你的回答：</strong> The shop <em>are</em> open on Sundays.</p>
+            <p><strong>更自然的写法：</strong> The shop is open on Sundays.</p>
+            <p class="note">主语 the shop 是单数，动词用 is。此处是固定示例，不是模型回复。</p>
+          </details>
+        </div>
       </div>
       <div class="input-area">
         <textarea id="message" maxlength="2000" placeholder="Write your thoughts in English..." aria-label="Your English reply"></textarea>
         <div class="actions">
-          <span id="status">Ready</span>
+          <span id="status" role="status">未开始</span>
           <button id="send" type="button">开始对话</button>
         </div>
         <div class="note">Enter 发送，Shift + Enter 换行。AI 会指出拼写、语法、用词和自然度问题。</div>
       </div>
     </section>
   </main>
+  <dialog class="review-dialog" id="review-dialog" aria-labelledby="review-title">
+    <h2 id="review-title">本次练习复盘</h2>
+    <p class="note">以下是模型给出的建议。复盘只保留在当前页面，下载后可以离线复习。</p>
+    <div class="review-content" id="review-content"></div>
+    <div class="actions">
+      <button id="download-review" type="button">下载纯文本</button>
+      <form method="dialog"><button class="secondary">关闭</button></form>
+    </div>
+  </dialog>
 <script>
 (() => {
   const el = id => document.getElementById(id);
-  const messages = el('messages'), send = el('send'), input = el('message'), status = el('status');
+  const messages = el('conversation'), scrollArea = el('messages'), send = el('send'), input = el('message'), status = el('status');
   const source = el('article-source'), articleText = el('article-text');
   const maxArticleChars = 12000;
-  let sessionId = null, busy = false;
+  let sessionId = null, busy = false, phase = 'comprehension';
+  let reviewTurns = [];
   function syncArticle() {
     const paste = source.value === 'paste';
     source.disabled = busy || Boolean(sessionId);
@@ -115,10 +152,11 @@
     return node;
   }
   function setBusy(v, label) {
-    busy = v; send.disabled = v; el('restart').disabled = v; input.disabled = v;
+    busy = v; send.disabled = v; el('restart').disabled = v; input.disabled = v || !sessionId;
+    el('review').disabled = !reviewTurns.length;
     syncArticle();
     if (label || !status.classList.contains('error')) {
-      status.textContent = label || (sessionId ? 'Ready' : 'Not started');
+      status.textContent = label || (sessionId ? (phase === 'discussion' ? '自由讨论' : '阅读理解') : '未开始');
     }
     if (v) status.classList.remove('error');
   }
@@ -126,7 +164,11 @@
     const response = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...options });
     let body;
     try { body = await response.json(); } catch { throw new Error('服务返回无效 JSON'); }
-    if (!response.ok) throw new Error(typeof body.detail === 'string' ? body.detail : '请求失败');
+    if (!response.ok) {
+      const error = new Error(typeof body.detail === 'string' ? body.detail : '请求失败，请检查输入后重试。');
+      error.status = response.status;
+      throw error;
+    }
     return body;
   }
   function renderFeedback(f) {
@@ -154,7 +196,7 @@
         for (const p of f.useful_phrases) text('li', p.phrase + ' — ' + p.meaning_zh, list);
       }
     }
-    messages.scrollTop = messages.scrollHeight;
+    scrollArea.scrollTop = scrollArea.scrollHeight;
   }
   async function start() {
     const paste = source.value === 'paste';
@@ -172,6 +214,9 @@
         ...(paste ? { body: JSON.stringify({ article_text: passage }) } : {}),
       });
       sessionId = data.session_id;
+      phase = data.feedback.phase;
+      reviewTurns = [];
+      el('setup-hint').hidden = true;
       el('paste-preview').textContent = passage || '';
       messages.replaceChildren();
       renderFeedback(data.feedback);
@@ -193,15 +238,60 @@
       text('div', 'You', bubble, 'who');
       text('div', content, bubble, 'text');
       input.value = '';
+      phase = data.phase;
+      reviewTurns.push({ answer: content, feedback: data });
       renderFeedback(data);
-    } catch (error) { status.textContent = error.message; status.classList.add('error'); }
-    finally { setBusy(false); }
+    } catch (error) {
+      showError(error.message);
+      if (error.status === 404) {
+        sessionId = null;
+        send.textContent = '重新开始';
+      }
+    } finally { setBusy(false); }
+    if (sessionId) input.focus();
   }
   source.addEventListener('change', () => {
     status.classList.remove('error');
     setBusy(false);
   });
-  syncArticle();
+  function correctionText(c) {
+    return c.original + ' → ' + c.suggested + '（' + c.explanation_zh + '）';
+  }
+  function reviewText() {
+    return ['NewsTalk AI 练习复盘', ...reviewTurns.map(({answer, feedback}, index) => [
+      '第 ' + (index + 1) + ' 轮',
+      '你的回答：' + answer,
+      ...(feedback.polished_version ? ['润色：' + feedback.polished_version] : []),
+      ...(feedback.corrections.length ? feedback.corrections.map(correctionText) : ['模型未标出明确错误。']),
+      ...feedback.useful_phrases.map(p => '表达：' + p.phrase + ' · ' + p.meaning_zh),
+    ].join('\n'))].join('\n\n') + '\n';
+  }
+  el('review').addEventListener('click', () => {
+    const target = el('review-content');
+    target.replaceChildren();
+    for (const {answer, feedback} of reviewTurns) {
+      const box = text('div', '', target, 'review-turn');
+      text('p', '你的回答：' + answer, box);
+      if (feedback.polished_version) text('p', '润色：' + feedback.polished_version, box);
+      if (feedback.corrections.length || feedback.useful_phrases.length) {
+        const list = text('ul', '', box);
+        for (const c of feedback.corrections) text('li', correctionText(c), list);
+        for (const p of feedback.useful_phrases) text('li', p.phrase + ' · ' + p.meaning_zh, list);
+      }
+      if (!feedback.corrections.length) text('p', '模型未标出明确错误。', box, 'note');
+    }
+    el('review-dialog').showModal();
+  });
+  el('download-review').addEventListener('click', () => {
+    const url = URL.createObjectURL(new Blob([reviewText()], {type:'text/plain;charset=utf-8'}));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'newstalk-review.txt';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  setBusy(false);
+  api('/api/status').then(data => { el('setup-hint').hidden = data.model_configured || Boolean(sessionId); }).catch(() => {});
   send.addEventListener('click', submit);
   input.addEventListener('keydown', event => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); submit(); }
@@ -215,7 +305,7 @@
     }
     sessionId = null; input.value = '';
     messages.replaceChildren();
-    text('p', '新会话未开始。', messages, 'note');
+    text('p', reviewTurns.length ? '新会话未开始。上次复盘保留到下一次练习开始前，可先下载。' : '新会话未开始。', messages, 'note');
     send.textContent = '开始对话';
     el('paste-preview').textContent = '';
     setBusy(false);
